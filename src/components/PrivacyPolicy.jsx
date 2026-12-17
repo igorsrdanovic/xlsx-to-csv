@@ -1,10 +1,16 @@
-import React from 'react';
+import { useEffect } from 'react';
+import { Link } from 'react-router-dom';
 
 const PrivacyPolicy = () => {
+  useEffect(() => {
+    document.title = 'Privacy Policy – XLSX to CSV Converter';
+  }, []);
+
   return (
     <div className="container mx-auto px-4 py-8">
-      <h1 className="text-2xl font-bold mb-4">Privacy Policy</h1>
-      <p className="mb-4">Last Updated: January 4, 2025</p>
+      <Link to="/" className="text-blue-600 hover:underline">&larr; Back to converter</Link>
+      <h1 className="text-2xl font-bold mb-4 mt-4">Privacy Policy</h1>
+      <p className="mb-4">Last Updated: December 17, 2026</p>
       <h2 className="text-xl font-semibold mb-2">Introduction</h2>
       <p className="mb-4">
         Welcome to the XLSX Converter ("we," "our," or "us"). We are committed to protecting your privacy and ensuring the security of your data. This Privacy Policy explains how our browser-based Excel to CSV converter handles your information.
@@ -64,16 +70,17 @@ const PrivacyPolicy = () => {
       <p className="mb-4">
         We use Google Analytics to understand how users interact with our application. This service:<br />
         - Collects anonymous usage data<br />
-        - Uses cookies to track user sessions<br />
+        - Only sets analytics cookies after you accept them in the cookie banner<br />
+        - Until then, receives only cookieless, aggregated measurements (Google Consent Mode)<br />
+        - Never receives your file names, file contents or cell data<br />
         - Processes data in accordance with Google's Privacy Policy<br />
-        - Implements IP anonymization<br />
-        - Respects Do Not Track (DNT) browser settings
+        - Is not loaded at all if your browser sends Do Not Track or Global Privacy Control
       </p>
       <p className="mb-4">
         You can opt-out of Google Analytics tracking by:<br />
-        - Using the Google Analytics Opt-out Browser Add-on<br />
-        - Enabling Do Not Track in your browser settings<br />
-        - Disabling cookies for our domain
+        - Choosing "Decline" in the cookie banner, or "Cookie settings" in the page footer<br />
+        - Enabling Do Not Track or Global Privacy Control in your browser<br />
+        - Using the Google Analytics Opt-out Browser Add-on
       </p>
       <h3 className="text-lg font-semibold mb-2">Other Third-Party Services</h3>
       <p className="mb-4">
@@ -92,7 +99,7 @@ const PrivacyPolicy = () => {
       </p>
       <h2 className="text-xl font-semibold mb-2">Contact Information</h2>
       <p className="mb-4">
-        For questions about this Privacy Policy, please contact us at [Your Contact Information].
+        For questions about this Privacy Policy, please contact us at <a href="mailto:contact@xlsx2csv.com" className="text-blue-600 underline">contact@xlsx2csv.com</a>.
       </p>
       <h2 className="text-xl font-semibold mb-2">Governing Law</h2>
       <p className="mb-4">
