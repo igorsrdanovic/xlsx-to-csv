@@ -1,10 +1,24 @@
-import React, { useState } from 'react';
-import { trackEvent } from '../utils/Analytics';
-import * as ExcelJS from 'exceljs';
-import Papa from 'papaparse';
-import JSZip from 'jszip';
-import { Helmet } from 'react-helmet';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { trackEvent } from '../utils/Analytics';
+import { openConsentBanner } from './ConsentBanner';
+import {
+  DELIMITERS,
+  EXPORT_FORMATS,
+  MAX_FILE_SIZE,
+  baseName,
+  exportData,
+  fileExtension,
+  isXlsx,
+  makeZip,
+  mimeType,
+  saveBlob,
+  sizeBucket,
+  workbookToSheets,
+} from '../utils/convert';
+
+const delimiterName = (char) =>
+  Object.keys(DELIMITERS).find((k) => DELIMITERS[k].char === char) || 'comma';
 
 const XLSXConverter = () => {
   const [sheetsData, setSheetsData] = useState([]);
@@ -20,241 +34,75 @@ const XLSXConverter = () => {
   const [batchFiles, setBatchFiles] = useState([]);
   const [batchMode, setBatchMode] = useState(false);
 
-  const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50MB
+  useEffect(() => {
+    document.title = 'XLSX to CSV Converter – free, private, in your browser';
+  }, []);
 
-  const processSheet = (worksheet) => {
-    const data = [];
-    let maxCells = 0;
+  const exportOpts = (tableName) => ({ delimiter, tableName });
+  const exportParams = () => ({
+    export_format: exportFormat,
+    ...(exportFormat === 'csv' ? { delimiter: delimiterName(delimiter) } : {}),
+  });
 
-    // First pass: determine the maximum number of columns
-    worksheet.eachRow((row) => {
-      maxCells = Math.max(maxCells, row.cellCount);
-    });
-
-    // Second pass: process the data with proper formatting
-    worksheet.eachRow((row, rowNumber) => {
-      const rowData = [];
-      
-      // Process each cell up to maxCells
-      for (let i = 1; i <= maxCells; i++) {
-        const cell = row.getCell(i);
-        let value = '';
-
-        try {
-          if (cell.value === null || cell.value === undefined) {
-            value = '';
-          } else if (cell.value instanceof Date) {
-            // Format date as YYYY-MM-DD
-            const date = cell.value;
-            const year = date.getFullYear();
-            const month = String(date.getMonth() + 1).padStart(2, '0');
-            const day = String(date.getDate()).padStart(2, '0');
-            value = `${year}-${month}-${day}`;
-          } else if (cell.type === ExcelJS.ValueType.RichText) {
-            value = (cell.text || '').trim();
-          } else if (cell.type === ExcelJS.ValueType.Formula) {
-            // Handle date results from formulas
-            if (cell.result instanceof Date) {
-              const date = cell.result;
-              const year = date.getFullYear();
-              const month = String(date.getMonth() + 1).padStart(2, '0');
-              const day = String(date.getDate()).padStart(2, '0');
-              value = `${year}-${month}-${day}`;
-            } else {
-              value = (cell.result?.toString() || '').trim();
-            }
-          } else if (cell.type === ExcelJS.ValueType.Hyperlink) {
-            // Handle hyperlinked emails - extract just the email text
-            if (typeof cell.value === 'object' && cell.value.text) {
-              value = cell.value.text.trim();
-            } else if (typeof cell.value === 'object' && cell.value.target) {
-              // If it's a mailto: link, extract just the email
-              const target = cell.value.target;
-              value = target.startsWith('mailto:') ? target.substring(7).trim() : target.trim();
-            } else {
-              value = cell.text?.trim() || '';
-            }
-          } else {
-            // Handle plain text that might be an email
-            const stringValue = cell.value.toString().trim();
-            // If the cell has a hyperlink property, prefer the text content
-            if (cell.hyperlink) {
-              value = cell.text?.trim() || stringValue;
-            } else {
-              value = stringValue;
-            }
-          }
-        } catch (cellError) {
-          console.warn('Error reading cell:', cellError);
-          value = '';
-        }
-        rowData.push(value);
-      }
-
-      // Ensure all rows have the same number of columns
-      while (rowData.length < maxCells) {
-        rowData.push('');
-      }
-
-      data.push(rowData);
-    });
-
-    return data;
+  const changeExportFormat = (format) => {
+    setExportFormat(format);
+    trackEvent('export_format_change', { export_format: format });
   };
 
-  const generateJSON = (data) => {
-    if (data.length === 0) return '[]';
-
-    const headers = data[0];
-    const rows = data.slice(1);
-
-    const jsonArray = rows.map(row => {
-      const obj = {};
-      headers.forEach((header, index) => {
-        obj[header || `column_${index}`] = row[index] || '';
-      });
-      return obj;
-    });
-
-    return JSON.stringify(jsonArray, null, 2);
+  const changeDelimiter = (char) => {
+    setDelimiter(char);
+    trackEvent('delimiter_change', { delimiter: delimiterName(char) });
   };
 
-  const generateSQL = (data, tableName = 'data') => {
-    if (data.length === 0) return '';
-
-    const headers = data[0];
-    const rows = data.slice(1);
-
-    const sanitizeIdentifier = (name) => {
-      return name.replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
-    };
-
-    const sanitizeValue = (value) => {
-      if (value === null || value === undefined || value === '') return 'NULL';
-      return `'${String(value).replace(/'/g, "''")}'`;
-    };
-
-    const columns = headers.map(h => sanitizeIdentifier(h || 'column'));
-
-    let sql = `-- SQL INSERT statements for ${tableName}\n\n`;
-
-    rows.forEach(row => {
-      const values = row.map(sanitizeValue).join(', ');
-      sql += `INSERT INTO ${tableName} (${columns.join(', ')}) VALUES (${values});\n`;
-    });
-
-    return sql;
+  const changeMode = (batch) => {
+    setBatchMode(batch);
+    trackEvent('mode_change', { mode: batch ? 'batch' : 'single' });
   };
 
-  const generateMarkdown = (data) => {
-    if (data.length === 0) return '';
-
-    let markdown = '';
-
-    data.forEach((row, rowIndex) => {
-      markdown += '| ' + row.join(' | ') + ' |\n';
-
-      if (rowIndex === 0) {
-        markdown += '| ' + row.map(() => '---').join(' | ') + ' |\n';
-      }
-    });
-
-    return markdown;
-  };
-
-  const generateHTML = (data) => {
-    if (data.length === 0) return '';
-
-    let html = '<table border="1" cellpadding="5" cellspacing="0">\n';
-
-    data.forEach((row, rowIndex) => {
-      const tag = rowIndex === 0 ? 'th' : 'td';
-      html += '  <tr>\n';
-      row.forEach(cell => {
-        const escaped = String(cell || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        html += `    <${tag}>${escaped}</${tag}>\n`;
-      });
-      html += '  </tr>\n';
-    });
-
-    html += '</table>';
-
-    return html;
-  };
-
-  const processFile = async (file) => {
+  const processFile = async (file, uploadMethod) => {
     if (!file) return;
 
-    // Validate file type
-    if (!file.name.endsWith('.xlsx')) {
+    if (!isXlsx(file)) {
       setError('Please select a valid XLSX file');
-      trackEvent('conversion_error', 'File', 'Invalid file type');
+      trackEvent('conversion_error', { error_type: 'invalid_type', mode: 'single' });
       return;
     }
 
-    // Validate file size
     if (file.size > MAX_FILE_SIZE) {
       const sizeMB = (file.size / (1024 * 1024)).toFixed(2);
       setError(`File is too large (${sizeMB}MB). Maximum file size is 50MB.`);
-      trackEvent('conversion_error', 'File', 'File too large', file.size);
+      trackEvent('conversion_error', { error_type: 'too_large', mode: 'single', file_size: sizeBucket(file.size) });
       return;
     }
 
     setLoading(true);
     setError('');
-    setProgress(0);
-    setFileName(file.name.replace('.xlsx', ''));
+    setFileName(baseName(file.name));
     setSheetsData([]);
     setSelectedSheet(0);
+    setProgressMessage('Reading workbook...');
+    setProgress(20);
 
-    trackEvent('conversion_started', 'File', file.name, file.size);
+    const started = performance.now();
+    trackEvent('conversion_start', { mode: 'single', upload_method: uploadMethod, file_size: sizeBucket(file.size) });
 
     try {
-      setProgressMessage('Reading file...');
-      setProgress(10);
-
-      const workbook = new ExcelJS.Workbook();
-      const arrayBuffer = await file.arrayBuffer();
-
-      setProgressMessage('Loading workbook...');
-      setProgress(30);
-
-      await workbook.xlsx.load(arrayBuffer);
-
-      setProgressMessage('Processing sheets...');
-      setProgress(50);
-
-      const totalSheets = workbook.worksheets.length;
-      const sheets = workbook.worksheets.map((worksheet, index) => {
-        const sheetProgress = 50 + ((index + 1) / totalSheets) * 40;
-        setProgress(Math.round(sheetProgress));
-        setProgressMessage(`Processing sheet ${index + 1} of ${totalSheets}...`);
-
-        const data = processSheet(worksheet);
-        const csv = Papa.unparse(data, {
-          quotes: false,
-          delimiter: delimiter,
-          quoteChar: '"',
-          escapeChar: '"',
-        });
-        return {
-          name: worksheet.name,
-          data: data,
-          csv: csv,
-          rowCount: data.length
-        };
-      });
-
+      const sheets = await workbookToSheets(file);
       setProgress(100);
       setProgressMessage('Conversion complete!');
       setSheetsData(sheets);
 
-      trackEvent('conversion_success', 'File', file.name, sheets.length);
-    } catch (error) {
-      console.error('Detailed error:', error);
-      const errorMsg = error.message || 'Error converting file';
-      setError(errorMsg);
-      trackEvent('conversion_error', 'File', errorMsg);
+      trackEvent('conversion_complete', {
+        mode: 'single',
+        file_size: sizeBucket(file.size),
+        sheet_count: sheets.length,
+        row_count: sheets.reduce((n, s) => n + s.rowCount, 0),
+        duration_ms: Math.round(performance.now() - started),
+      });
+    } catch (err) {
+      console.error('Conversion failed:', err);
+      setError(err.message || 'Error converting file');
+      trackEvent('conversion_error', { error_type: 'parse_error', mode: 'single', file_size: sizeBucket(file.size) });
     } finally {
       setLoading(false);
       setTimeout(() => {
@@ -264,9 +112,38 @@ const XLSXConverter = () => {
     }
   };
 
+  const queueBatchFiles = (fileList, uploadMethod) => {
+    const files = Array.from(fileList || []);
+    if (files.length === 0) return;
+
+    setBatchMode(true);
+    setBatchFiles((prev) => {
+      const nextId = prev.reduce((m, f) => Math.max(m, f.id + 1), 0);
+      return [
+        ...prev,
+        ...files.map((file, i) => ({
+          id: nextId + i,
+          file,
+          name: file.name,
+          status: 'pending', // pending, processing, completed, error
+          progress: 0,
+          sheets: [],
+          error: null,
+        })),
+      ];
+    });
+
+    trackEvent('batch_files_added', { file_count: files.length, upload_method: uploadMethod });
+  };
+
   const handleFileChange = async (event) => {
-    const file = event.target.files[0];
-    await processFile(file);
+    await processFile(event.target.files[0], 'file_picker');
+    event.target.value = '';
+  };
+
+  const handleMultiFileChange = (event) => {
+    queueBatchFiles(event.target.files, 'file_picker');
+    event.target.value = '';
   };
 
   const handleDragOver = (e) => {
@@ -286,232 +163,93 @@ const XLSXConverter = () => {
     e.stopPropagation();
     setIsDragging(false);
 
-    const file = e.dataTransfer.files[0];
-    if (file) {
-      processFile(file);
+    const { files } = e.dataTransfer;
+    if (!files || files.length === 0) return;
+    if (batchMode || files.length > 1) {
+      queueBatchFiles(files, 'drag_drop');
+    } else {
+      processFile(files[0], 'drag_drop');
     }
   };
 
-  const generateExportData = (data, format) => {
-    switch (format) {
-      case 'csv':
-      case 'tsv':
-        return Papa.unparse(data, {
-          quotes: false,
-          delimiter: delimiter,
-          quoteChar: '"',
-          escapeChar: '"',
-        });
-      case 'json':
-        return generateJSON(data);
-      case 'sql':
-        return generateSQL(data, fileName || 'data');
-      case 'markdown':
-        return generateMarkdown(data);
-      case 'html':
-        return generateHTML(data);
-      default:
-        return Papa.unparse(data, {
-          quotes: false,
-          delimiter: delimiter,
-          quoteChar: '"',
-          escapeChar: '"',
-        });
-    }
-  };
+  const sheetFileName = (base, sheetName) => `${base}_${sheetName}.${fileExtension(exportFormat, delimiter)}`;
 
-  const getFileExtension = (format) => {
-    switch (format) {
-      case 'csv':
-        return delimiter === ',' ? 'csv' : delimiter === '\t' ? 'tsv' : 'csv';
-      case 'tsv':
-        return 'tsv';
-      case 'json':
-        return 'json';
-      case 'sql':
-        return 'sql';
-      case 'markdown':
-        return 'md';
-      case 'html':
-        return 'html';
-      default:
-        return 'csv';
-    }
-  };
-
-  const getMimeType = (format) => {
-    switch (format) {
-      case 'csv':
-      case 'tsv':
-        return 'text/csv;charset=utf-8;';
-      case 'json':
-        return 'application/json;charset=utf-8;';
-      case 'sql':
-        return 'text/plain;charset=utf-8;';
-      case 'markdown':
-        return 'text/markdown;charset=utf-8;';
-      case 'html':
-        return 'text/html;charset=utf-8;';
-      default:
-        return 'text/plain;charset=utf-8;';
-    }
-  };
-
-  const downloadFile = (sheetData, sheetName, format = exportFormat) => {
-    const exportData = generateExportData(sheetData.data, format);
-    const blob = new Blob([exportData], { type: getMimeType(format) });
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(blob);
-
-    const extension = getFileExtension(format);
-    link.download = `${fileName}_${sheetName}.${extension}`;
-    link.click();
-
-    trackEvent('download_sheet', 'Export', `${sheetName} (${format})`, sheetData.rowCount);
+  const downloadFile = (sheetData) => {
+    const content = exportData(sheetData.data, exportFormat, exportOpts(fileName));
+    saveBlob(new Blob([content], { type: mimeType(exportFormat) }), sheetFileName(fileName, sheetData.name));
+    trackEvent('export_download', { ...exportParams(), scope: 'sheet', sheet_count: 1, row_count: sheetData.rowCount });
   };
 
   const downloadAllSheets = () => {
-    sheetsData.forEach(sheet => {
-      downloadFile(sheet, sheet.name, exportFormat);
+    sheetsData.forEach((sheet) => {
+      const content = exportData(sheet.data, exportFormat, exportOpts(fileName));
+      saveBlob(new Blob([content], { type: mimeType(exportFormat) }), sheetFileName(fileName, sheet.name));
     });
-    trackEvent('download_all', 'Export', `All sheets (${exportFormat})`, sheetsData.length);
+    trackEvent('export_download', { ...exportParams(), scope: 'all_sheets', sheet_count: sheetsData.length });
   };
 
   const downloadAllSheetsAsZip = async () => {
-    const zip = new JSZip();
-
-    sheetsData.forEach(sheet => {
-      const exportData = generateExportData(sheet.data, exportFormat);
-      const extension = getFileExtension(exportFormat);
-      zip.file(`${fileName}_${sheet.name}.${extension}`, exportData);
-    });
-
-    const blob = await zip.generateAsync({ type: 'blob' });
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(blob);
-    link.download = `${fileName}_all_sheets.zip`;
-    link.click();
-
-    trackEvent('download_zip', 'Export', `All sheets ZIP (${exportFormat})`, sheetsData.length);
+    const blob = await makeZip(
+      sheetsData.map((sheet) => ({
+        name: sheetFileName(fileName, sheet.name),
+        content: exportData(sheet.data, exportFormat, exportOpts(fileName)),
+      }))
+    );
+    saveBlob(blob, `${fileName}_all_sheets.zip`);
+    trackEvent('export_download', { ...exportParams(), scope: 'all_sheets_zip', sheet_count: sheetsData.length });
   };
 
-  const handleMultiFileChange = async (event) => {
-    const files = Array.from(event.target.files);
-    if (files.length === 0) return;
-
-    setBatchMode(true);
-    setBatchFiles(files.map((file, index) => ({
-      id: index,
-      file: file,
-      name: file.name,
-      status: 'pending', // pending, processing, completed, error
-      progress: 0,
-      sheets: [],
-      error: null
-    })));
-
-    trackEvent('batch_upload', 'Batch', 'Files uploaded', files.length);
-  };
+  const updateBatchFile = (id, patch) =>
+    setBatchFiles((prev) => prev.map((f) => (f.id === id ? { ...f, ...patch } : f)));
 
   const processBatchFiles = async () => {
-    for (let i = 0; i < batchFiles.length; i++) {
-      const fileEntry = batchFiles[i];
+    const pending = batchFiles.filter((f) => f.status === 'pending');
+    let ok = 0;
+    let failed = 0;
+    const started = performance.now();
 
-      if (fileEntry.status !== 'pending') continue;
+    for (const entry of pending) {
+      if (!isXlsx(entry.file)) {
+        updateBatchFile(entry.id, { status: 'error', error: 'Invalid file type' });
+        failed++;
+        continue;
+      }
+      if (entry.file.size > MAX_FILE_SIZE) {
+        const sizeMB = (entry.file.size / (1024 * 1024)).toFixed(2);
+        updateBatchFile(entry.id, { status: 'error', error: `File too large (${sizeMB}MB)` });
+        failed++;
+        continue;
+      }
 
-      // Update status to processing
-      setBatchFiles(prev => prev.map(f =>
-        f.id === fileEntry.id ? { ...f, status: 'processing', progress: 0 } : f
-      ));
-
+      updateBatchFile(entry.id, { status: 'processing', progress: 30 });
       try {
-        // Validate file
-        if (!fileEntry.file.name.endsWith('.xlsx')) {
-          setBatchFiles(prev => prev.map(f =>
-            f.id === fileEntry.id ? { ...f, status: 'error', error: 'Invalid file type' } : f
-          ));
-          continue;
-        }
-
-        if (fileEntry.file.size > MAX_FILE_SIZE) {
-          const sizeMB = (fileEntry.file.size / (1024 * 1024)).toFixed(2);
-          setBatchFiles(prev => prev.map(f =>
-            f.id === fileEntry.id ? { ...f, status: 'error', error: `File too large (${sizeMB}MB)` } : f
-          ));
-          continue;
-        }
-
-        // Process file
-        setBatchFiles(prev => prev.map(f =>
-          f.id === fileEntry.id ? { ...f, progress: 10 } : f
-        ));
-
-        const workbook = new ExcelJS.Workbook();
-        const arrayBuffer = await fileEntry.file.arrayBuffer();
-
-        setBatchFiles(prev => prev.map(f =>
-          f.id === fileEntry.id ? { ...f, progress: 30 } : f
-        ));
-
-        await workbook.xlsx.load(arrayBuffer);
-
-        setBatchFiles(prev => prev.map(f =>
-          f.id === fileEntry.id ? { ...f, progress: 50 } : f
-        ));
-
-        const sheets = workbook.worksheets.map((worksheet) => {
-          const data = processSheet(worksheet);
-          return {
-            name: worksheet.name,
-            data: data,
-            rowCount: data.length
-          };
-        });
-
-        setBatchFiles(prev => prev.map(f =>
-          f.id === fileEntry.id ? {
-            ...f,
-            status: 'completed',
-            progress: 100,
-            sheets: sheets
-          } : f
-        ));
-
-      } catch (error) {
-        setBatchFiles(prev => prev.map(f =>
-          f.id === fileEntry.id ? {
-            ...f,
-            status: 'error',
-            error: error.message || 'Processing error'
-          } : f
-        ));
+        const sheets = await workbookToSheets(entry.file);
+        updateBatchFile(entry.id, { status: 'completed', progress: 100, sheets });
+        ok++;
+      } catch (err) {
+        updateBatchFile(entry.id, { status: 'error', error: err.message || 'Processing error' });
+        failed++;
       }
     }
 
-    trackEvent('batch_process_complete', 'Batch', 'All files processed');
+    trackEvent('batch_complete', {
+      file_count: pending.length,
+      success_count: ok,
+      error_count: failed,
+      duration_ms: Math.round(performance.now() - started),
+    });
   };
 
   const downloadBatchAsZip = async () => {
-    const zip = new JSZip();
-
-    batchFiles.forEach(fileEntry => {
-      if (fileEntry.status === 'completed' && fileEntry.sheets.length > 0) {
-        const baseName = fileEntry.name.replace('.xlsx', '');
-        fileEntry.sheets.forEach(sheet => {
-          const exportData = generateExportData(sheet.data, exportFormat);
-          const extension = getFileExtension(exportFormat);
-          zip.file(`${baseName}_${sheet.name}.${extension}`, exportData);
-        });
-      }
-    });
-
-    const blob = await zip.generateAsync({ type: 'blob' });
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(blob);
-    link.download = `batch_export_${Date.now()}.zip`;
-    link.click();
-
-    trackEvent('batch_download_zip', 'Batch', `Batch ZIP (${exportFormat})`);
+    const done = batchFiles.filter((f) => f.status === 'completed');
+    const entries = done.flatMap((f) =>
+      f.sheets.map((sheet) => ({
+        name: sheetFileName(baseName(f.name), sheet.name),
+        content: exportData(sheet.data, exportFormat, exportOpts(baseName(f.name))),
+      }))
+    );
+    saveBlob(await makeZip(entries), `batch_export_${Date.now()}.zip`);
+    trackEvent('export_download', { ...exportParams(), scope: 'batch_zip', file_count: done.length, sheet_count: entries.length });
   };
 
   const clearBatch = () => {
@@ -519,13 +257,44 @@ const XLSXConverter = () => {
     setBatchMode(false);
   };
 
+  const selectClass =
+    'flex-1 border rounded-md px-3 py-2 bg-white focus:ring-2 focus:ring-blue-500 focus:border-blue-500';
+
+  const exportOptions = (
+    <div className="grid md:grid-cols-2 gap-4">
+      <div className="flex items-center space-x-4 bg-gray-50 p-4 rounded-lg">
+        <label htmlFor="export-format" className="font-medium text-gray-700 whitespace-nowrap">Export Format:</label>
+        <select
+          id="export-format"
+          value={exportFormat}
+          onChange={(e) => changeExportFormat(e.target.value)}
+          className={selectClass}
+        >
+          {Object.entries(EXPORT_FORMATS).map(([key, f]) => (
+            <option key={key} value={key}>{f.label}</option>
+          ))}
+        </select>
+      </div>
+      {exportFormat === 'csv' && (
+        <div className="flex items-center space-x-4 bg-gray-50 p-4 rounded-lg">
+          <label htmlFor="delimiter" className="font-medium text-gray-700">Delimiter:</label>
+          <select
+            id="delimiter"
+            value={delimiterName(delimiter)}
+            onChange={(e) => changeDelimiter(DELIMITERS[e.target.value].char)}
+            className={selectClass}
+          >
+            {Object.entries(DELIMITERS).map(([key, d]) => (
+              <option key={key} value={key}>{d.label}</option>
+            ))}
+          </select>
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <>
-      <Helmet>
-        <title>XLSX to CSV Converter</title>
-        <meta name="description" content="Convert your XLSX files to CSV format easily and quickly with our online converter." />
-        <meta name="keywords" content="XLSX to CSV, online converter, file conversion" />
-      </Helmet>
       <div className="min-h-screen bg-gradient-to-b from-gray-50 to-white">
         {/* Header */}
         <header className="bg-white shadow-sm">
@@ -566,7 +335,7 @@ const XLSXConverter = () => {
               {!loading && sheetsData.length === 0 && batchFiles.length === 0 && (
                 <div className="flex items-center justify-center space-x-4 p-4 bg-gray-50 rounded-lg">
                   <button
-                    onClick={() => setBatchMode(false)}
+                    onClick={() => changeMode(false)}
                     className={`px-4 py-2 rounded-md font-medium transition-colors ${
                       !batchMode
                         ? 'bg-blue-600 text-white'
@@ -576,7 +345,7 @@ const XLSXConverter = () => {
                     Single File
                   </button>
                   <button
-                    onClick={() => setBatchMode(true)}
+                    onClick={() => changeMode(true)}
                     className={`px-4 py-2 rounded-md font-medium transition-colors ${
                       batchMode
                         ? 'bg-blue-600 text-white'
@@ -619,39 +388,7 @@ const XLSXConverter = () => {
               </div>
 
               {/* Export Format & Delimiter Selectors */}
-              {!loading && sheetsData.length === 0 && batchFiles.length === 0 && (
-                <div className="grid md:grid-cols-2 gap-4">
-                  <div className="flex items-center space-x-4 bg-gray-50 p-4 rounded-lg">
-                    <label className="font-medium text-gray-700 whitespace-nowrap">Export Format:</label>
-                    <select
-                      value={exportFormat}
-                      onChange={(e) => setExportFormat(e.target.value)}
-                      className="flex-1 border rounded-md px-3 py-2 bg-white focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-                    >
-                      <option value="csv">CSV</option>
-                      <option value="json">JSON</option>
-                      <option value="sql">SQL</option>
-                      <option value="markdown">Markdown</option>
-                      <option value="html">HTML</option>
-                    </select>
-                  </div>
-                  {(exportFormat === 'csv' || exportFormat === 'tsv') && (
-                    <div className="flex items-center space-x-4 bg-gray-50 p-4 rounded-lg">
-                      <label className="font-medium text-gray-700">Delimiter:</label>
-                      <select
-                        value={delimiter}
-                        onChange={(e) => setDelimiter(e.target.value)}
-                        className="flex-1 border rounded-md px-3 py-2 bg-white focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-                      >
-                        <option value=",">Comma (,)</option>
-                        <option value=";">Semicolon (;)</option>
-                        <option value="\t">Tab</option>
-                        <option value="|">Pipe (|)</option>
-                      </select>
-                    </div>
-                  )}
-                </div>
-              )}
+              {!loading && sheetsData.length === 0 && exportOptions}
 
               {error && (
                 <div className="bg-red-50 border border-red-200 rounded-md p-4">
@@ -754,38 +491,7 @@ const XLSXConverter = () => {
               {/* Sheets Section */}
               {sheetsData.length > 0 && (
                 <div className="space-y-6">
-                  {/* Export Format & Delimiter Selector */}
-                  <div className="grid md:grid-cols-2 gap-4">
-                    <div className="flex items-center space-x-4 bg-gray-50 p-4 rounded-lg">
-                      <label className="font-medium text-gray-700 whitespace-nowrap">Export Format:</label>
-                      <select
-                        value={exportFormat}
-                        onChange={(e) => setExportFormat(e.target.value)}
-                        className="flex-1 border rounded-md px-3 py-2 bg-white focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-                      >
-                        <option value="csv">CSV</option>
-                        <option value="json">JSON</option>
-                        <option value="sql">SQL</option>
-                        <option value="markdown">Markdown</option>
-                        <option value="html">HTML</option>
-                      </select>
-                    </div>
-                    {(exportFormat === 'csv' || exportFormat === 'tsv') && (
-                      <div className="flex items-center space-x-4 bg-gray-50 p-4 rounded-lg">
-                        <label className="font-medium text-gray-700">Delimiter:</label>
-                        <select
-                          value={delimiter}
-                          onChange={(e) => setDelimiter(e.target.value)}
-                          className="flex-1 border rounded-md px-3 py-2 bg-white focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-                        >
-                          <option value=",">Comma (,)</option>
-                          <option value=";">Semicolon (;)</option>
-                          <option value="\t">Tab</option>
-                          <option value="|">Pipe (|)</option>
-                        </select>
-                      </div>
-                    )}
-                  </div>
+                  {exportOptions}
 
                   {/* Sheet Controls */}
                   <div className="flex flex-col space-y-4">
@@ -804,7 +510,7 @@ const XLSXConverter = () => {
                           ))}
                         </select>
                         <button
-                          onClick={() => downloadFile(sheetsData[selectedSheet], sheetsData[selectedSheet].name)}
+                          onClick={() => downloadFile(sheetsData[selectedSheet])}
                           className="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 transition-colors whitespace-nowrap focus:ring-2 focus:ring-offset-2 focus:ring-blue-500"
                         >
                           Download Sheet
@@ -876,7 +582,7 @@ const XLSXConverter = () => {
               </div>
               <div className="bg-white p-6 rounded-lg shadow">
                 <h3 className="text-xl font-semibold mb-2">Fast & Free</h3>
-                <p className="text-gray-600">Convert files instantly with no size limits. Always free to use.</p>
+                <p className="text-gray-600">Convert files up to 50MB instantly. Always free to use.</p>
               </div>
             </div>
           </section>
@@ -949,9 +655,14 @@ const XLSXConverter = () => {
                       Terms of Service
                     </Link>
                   </li>
+                  <li>
+                    <button onClick={openConsentBanner} className="text-base text-gray-500 hover:text-gray-900">
+                      Cookie settings
+                    </button>
+                  </li>
                 </ul>
               </div>
-              <div>
+              <div id="contact">
                 <h2 className="text-sm font-semibold text-gray-400 uppercase tracking-wider">Contact</h2>
                 <p className="mt-4 text-base text-gray-500">
                   Questions? Reach out at{' '}
@@ -963,7 +674,7 @@ const XLSXConverter = () => {
             </div>
             <div className="mt-8 border-t border-gray-200 pt-8">
               <p className="text-base text-gray-400 text-center">
-                &copy; {new Date().getFullYear()} Company. All rights reserved.
+                &copy; {new Date().getFullYear()} XLSX Converter. All rights reserved.
               </p>
             </div>
           </div>
